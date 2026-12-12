@@ -58,3 +58,16 @@ def test_dashboard_reattaches_to_live_run(tmp_path):
     assert dashboard.Launcher.workdir == wd and dashboard.Launcher.proc.poll() is None
     assert "error" in dashboard.Launcher.start(tmp_path, "", "second run", False)
     dashboard.Launcher.proc = dashboard.Launcher.workdir = None
+
+
+def test_finish_writes_stop_and_autopilot_stops_watching(tmp_path, monkeypatch):
+    class Alive:
+        def poll(self):
+            return None
+    dashboard.Launcher.proc, dashboard.Launcher.workdir = Alive(), tmp_path
+    assert dashboard.Launcher.finish().get("ok") and (tmp_path / "STOP").exists()
+    dashboard.Launcher.proc = dashboard.Launcher.workdir = None
+    monkeypatch.setattr(autopilot, "build_llm", lambda s: None)
+    monkeypatch.setattr(autopilot, "_one_job", lambda *a, **k: {"verdict": "PASS"})
+    # --watch would wait forever; the STOP file makes it finish right after the first job
+    assert autopilot.main(["--workdir", str(tmp_path), "--problem", "x", "--watch"]) == 0

@@ -120,7 +120,7 @@ def main(argv=None) -> int:
         seen: set[int] = set()
         watching = bool(slug) and not a.no_issues
         n_req = 0
-        while time.time() < deadline:      # keep accepting change requests until the deadline
+        while time.time() < deadline and not (base / "STOP").exists():   # accept change requests until the deadline or a Finish
             work = []
             for f in sorted(inbox.glob("*.md")):
                 text = f.read_text(encoding="utf-8", errors="replace").strip()
@@ -136,7 +136,10 @@ def main(argv=None) -> int:
                 if not watching and not a.watch:
                     break                  # nothing to watch: finish once the queue is empty
                 reporter.update(now="Idle: watching for new issues and change requests")
-                time.sleep(a.poll)
+                for _ in range(max(1, a.poll // 2)):      # short sleeps so Finish reacts quickly
+                    if (base / "STOP").exists():
+                        break
+                    time.sleep(2)
                 continue
             for tag, req, issue in work:
                 reporter.update(now=f"Accepted {tag}: {req.splitlines()[0]}"[:200])

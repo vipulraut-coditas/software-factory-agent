@@ -208,7 +208,7 @@ class Launcher:
             return {"error": "A run is in progress. Use the Change request box to add work to it."}
         wd = root / "auto" / time.strftime("%Y%m%d-%H%M%S")
         wd.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, "-m", "factory.autopilot", "--workdir", str(wd)]
+        cmd = [sys.executable, "-m", "factory.autopilot", "--workdir", str(wd), "--watch"]
         if repo_url:
             cmd += ["--repo-url", repo_url]
         if problem:
@@ -237,6 +237,14 @@ class Launcher:
             if _pid_alive(pid):
                 cls.proc, cls.workdir, cls.started = _Adopted(pid), d, (d / "pid").stat().st_mtime
                 return
+
+    @classmethod
+    def finish(cls) -> dict:
+        """Ask the running factory to stop after its current job; it then sends 'done'."""
+        if not (cls.proc and cls.proc.poll() is None and cls.workdir):
+            return {"error": "No factory run is active."}
+        (cls.workdir / "STOP").write_text("finish", encoding="utf-8")
+        return {"ok": True}
 
     @classmethod
     def queue(cls, root: Path, text: str) -> dict:
@@ -293,12 +301,14 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         origin = self.headers.get("Origin", "")
         # only our own page may start runs (blocks other websites from posting to localhost)
-        if path not in ("/api/start", "/api/request") or origin not in (f"http://{host}",) or not self.headers.get("Content-Type", "").startswith("application/json"):
+        if path not in ("/api/start", "/api/request", "/api/finish") or origin not in (f"http://{host}",) or not self.headers.get("Content-Type", "").startswith("application/json"):
             return self._send(403, b'{"error":"forbidden"}')
         try:
             n = int(self.headers.get("Content-Length", "0"))
             data = json.loads(self.rfile.read(min(n, 200000)) or b"{}")
-            if path == "/api/request":
+            if path == "/api/finish":
+                res = Launcher.finish()
+            elif path == "/api/request":
                 res = Launcher.queue(self.root.resolve(), str(data.get("text", "")))
             else:
                 res = Launcher.start(self.root.resolve(), str(data.get("repo_url", "")), str(data.get("problem", "")), bool(data.get("push")))
@@ -424,7 +434,7 @@ ul{margin:4px 0;padding-left:18px}a{color:var(--violet)}
 <section id="cr" style="display:none"><form id="crf" class="card">
  <h2>Change request <small>(sent to the running factory)</small></h2>
  <textarea id="crt" rows="3" placeholder="Describe a new requirement or change. The factory builds it right after the current job."></textarea>
- <div class="row"><button id="crgo" type="submit">＋ Send change request</button><span id="crmsg"></span> <span id="crcount" class="hint"></span></div>
+ <div class="row"><button id="crgo" type="submit">＋ Send change request</button><button id="crfin" type="button" class="toggle">■ Finish (send done)</button><span id="crmsg"></span> <span id="crcount" class="hint"></span></div>
 </form></section>
 <main id="app"><p>Waiting for a run… start one with <code>python -m factory.demo</code> or <code>factory-auto</code>.</p></main>
 <script>
@@ -443,6 +453,7 @@ async function launch(){try{const l=await (await fetch('/api/launch')).json();co
  el.innerHTML=`<span class="pill ${c}">${l.state}</span> ${l.state==='running'?'factory is working ('+l.seconds+'s) - the board below follows it':''}${l.state==='failed'?'<pre>'+esc(l.log)+'</pre>':''}`;
  $('#go').disabled=l.state==='running';
  $('#cr').style.display=l.state==='running'?'':'none';$('#crcount').textContent='queued: '+(l.queued||0)+' · accepted: '+(l.accepted||0)}catch(e){}}
+$('#crfin').onclick=async()=>{const r=await fetch('/api/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const j=await r.json();$('#crmsg').textContent=r.ok?'Finishing after the current job, then sending done.':(j.error||'could not finish');launch()};
 $('#crf').onsubmit=async e=>{e.preventDefault();const t=$('#crt').value.trim(),m=$('#crmsg');m.textContent='';
  if(!t){m.textContent='Describe the change first.';return}
  const r=await fetch('/api/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});

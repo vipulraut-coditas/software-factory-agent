@@ -135,6 +135,9 @@ The factory keeps working after the first job and accepts new work at any time, 
 - **Dashboard**: while a run is active, use the **Change request** box that appears under the start form and press
   "Send change request". It shows how many are queued and accepted, and each is built after the current job. From the command line, drop a `.md` file into
   `<workdir>/inbox/`.
+- Runs started from the dashboard **stay open** (also without a GitHub repo, `--watch` on the command line) so a change
+  request can arrive at any time. Press **Finish (send done)** in the Change request box to end the run cleanly:
+  the factory completes the current job, sends `done` and exits. A new run can then be started.
 - A job that crashes is recorded and the factory moves on to the next request.
 
 Every job is logged in the target repo under `factory-logs/<job>/` (request, plan, tests, per-round reports,
@@ -184,7 +187,7 @@ pytest (default, also for empty repos), Maven, Gradle, Jest (needs `jest-junit`)
 ## Develop and test
 
 ```bash
-python -m pytest        # 50 tests, a scripted fake model (factory/fakes.py), no network
+python -m pytest        # 51 tests, a scripted fake model (factory/fakes.py), no network
 ```
 
 Covers unit tests, the verify scenarios (feature missing, built, test weakened, broken code),
