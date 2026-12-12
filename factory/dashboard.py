@@ -445,7 +445,8 @@ const LABEL={todo:'To Do',in_progress:'In Progress',in_review:'In QA Review',rew
 async function loadRuns(){const r=await (await fetch('/api/runs')).json();const sel=$('#runs');
  if(JSON.stringify(r)!==sel.dataset.l){sel.dataset.l=JSON.stringify(r);sel.innerHTML=r.map(x=>`<option>${esc(x)}</option>`).join('');if(cur&&r.includes(cur))sel.value=cur}
  if(waitPrefix){const m=r.find(x=>x.startsWith(waitPrefix));if(m){cur=m;sel.value=cur;waitPrefix=null}}
- if(!cur&&r.length&&!waitPrefix){cur=r[0];sel.value=cur}}
+ if(!cur&&r.length&&!waitPrefix){let a=null;try{const l=await (await fetch('/api/launch')).json();if(l.state==='running')a=r.find(x=>x.startsWith(l.prefix))}catch(e){}
+  cur=a||r[0];sel.value=cur}}
 $('#runs').onchange=e=>{cur=e.target.value;tick()};
 async function launch(){try{const l=await (await fetch('/api/launch')).json();const el=$('#launch');
  if(l.state==='idle'){el.innerHTML='';return}
