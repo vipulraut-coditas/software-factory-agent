@@ -51,7 +51,9 @@ def make_planner(llm):
         (Path(run_dir) / "repo_map.txt").write_text(rmap, encoding="utf-8")
         tracked = set(ls_files(repo))
         try:
-            sel = ask_json(llm, f"REQUEST:\n{request}\n\nREPO MAP:\n{rmap}", SYS_SELECT, FilesToRead,
+            # a short file list: cap the reply so a repetition loop cannot run for minutes
+            short = llm.bind(max_tokens=1500) if hasattr(llm, "bind") else llm
+            sel = ask_json(short, f"REQUEST:\n{request}\n\nREPO MAP:\n{rmap}", SYS_SELECT, FilesToRead,
                            agent="planner.select", run_dir=run_dir)
             files = read_selected(repo, sel.files, tracked)
         except StructuredError:
