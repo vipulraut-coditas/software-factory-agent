@@ -132,8 +132,8 @@ The factory keeps working after the first job and accepts new work at any time, 
 
 - **New GitHub issues** on the repo are picked up automatically and built (polled every `--poll` seconds).
   With push on and a token set, the factory comments the result on the issue.
-- **Dashboard**: while a run is active, type a change request (text only) on the start page and press
-  "Queue change request". It is built after the current job. From the command line, drop a `.md` file into
+- **Dashboard**: while a run is active, use the **Change request** box that appears under the start form and press
+  "Send change request". It shows how many are queued and accepted, and each is built after the current job. From the command line, drop a `.md` file into
   `<workdir>/inbox/`.
 - A job that crashes is recorded and the factory moves on to the next request.
 
@@ -184,7 +184,7 @@ pytest (default, also for empty repos), Maven, Gradle, Jest (needs `jest-junit`)
 ## Develop and test
 
 ```bash
-python -m pytest        # 45 tests, a scripted fake model (factory/fakes.py), no network
+python -m pytest        # 50 tests, a scripted fake model (factory/fakes.py), no network
 ```
 
 Covers unit tests, the verify scenarios (feature missing, built, test weakened, broken code),

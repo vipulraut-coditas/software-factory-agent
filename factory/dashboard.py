@@ -168,6 +168,26 @@ def build_view(run: Path, root: Path) -> dict:
 _GH = re.compile(r"^(https://github\.com/[\w.-]+/[\w.-]+(\.git)?/?|git@github\.com:[\w.-]+/[\w.-]+(\.git)?|[\w.-]+/[\w.-]+)$")
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=10).stdout
+            return str(pid) in out
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+class _Adopted:
+    """Stand-in for a run started before this dashboard (re)started."""
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self):
+        return None if _pid_alive(self.pid) else 0
+
+
 class Launcher:
     """Starts `factory.autopilot` as a child process. Secrets (GITHUB_TOKEN, model key) come from this
     process's environment, never from the browser form."""
@@ -185,12 +205,7 @@ class Launcher:
         if len(problem) > 60000:
             return {"error": "Problem statement is too long (max 60,000 characters)."}
         if cls.proc and cls.proc.poll() is None:
-            if repo_url or not problem or not cls.workdir:
-                return {"error": "A run is in progress. Send a change request as text only (no GitHub link); it is queued and built next."}
-            box = cls.workdir / "inbox"
-            box.mkdir(exist_ok=True)
-            (box / f"{time.strftime('%H%M%S')}-{len(list(box.iterdir())):03d}.md").write_text(problem, encoding="utf-8")
-            return {"ok": True, "queued": True, "prefix": str(cls.workdir.relative_to(root)).replace("\\", "/") + "/"}
+            return {"error": "A run is in progress. Use the Change request box to add work to it."}
         wd = root / "auto" / time.strftime("%Y%m%d-%H%M%S")
         wd.mkdir(parents=True, exist_ok=True)
         cmd = [sys.executable, "-m", "factory.autopilot", "--workdir", str(wd)]
@@ -204,7 +219,40 @@ class Launcher:
         log = open(wd / "factory.log", "wb")
         cls.proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=os.environ.copy(), cwd=str(Path(__file__).resolve().parent.parent))
         cls.workdir, cls.started = wd, time.time()
+        (wd / "pid").write_text(str(cls.proc.pid), encoding="utf-8")
         return {"ok": True, "prefix": str(wd.relative_to(root)).replace("\\", "/") + "/"}
+
+    @classmethod
+    def recover(cls, root: Path) -> None:
+        """After a dashboard restart: re-attach to a run that is still alive, so it is not forgotten
+        (and a second run is not started on top of it)."""
+        base = root / "auto"
+        if cls.proc or not base.is_dir():
+            return
+        for d in sorted((x for x in base.iterdir() if x.is_dir()), reverse=True)[:5]:
+            try:
+                pid = int((d / "pid").read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if _pid_alive(pid):
+                cls.proc, cls.workdir, cls.started = _Adopted(pid), d, (d / "pid").stat().st_mtime
+                return
+
+    @classmethod
+    def queue(cls, root: Path, text: str) -> dict:
+        """Add a change request to the active run; the autopilot picks it up from <workdir>/inbox."""
+        text = text.strip()
+        if not text:
+            return {"error": "Describe the change you want."}
+        if len(text) > 60000:
+            return {"error": "Change request is too long (max 60,000 characters)."}
+        if not (cls.proc and cls.proc.poll() is None and cls.workdir):
+            return {"error": "No factory run is active. Start a run first."}
+        box = cls.workdir / "inbox"
+        box.mkdir(exist_ok=True)
+        n = len(list(box.iterdir())) + 1
+        (box / f"{time.strftime('%H%M%S')}-{n:03d}.md").write_text(text, encoding="utf-8")
+        return {"ok": True, "queued": True}
 
     @classmethod
     def status(cls, root: Path) -> dict:
@@ -218,7 +266,11 @@ class Launcher:
         for k in os.environ:       # belt and braces: never echo a secret back to the page
             if k.endswith(("TOKEN", "API_KEY")) and os.environ[k]:
                 tail = tail.replace(os.environ[k], "***")
-        return {"state": "running" if rc is None else ("finished" if rc == 0 else "failed"), "returncode": rc,
+        box = cls.workdir / "inbox"
+        queued = len(list(box.glob("*.md"))) if box.is_dir() else 0
+        accepted = len(list(box.glob("*.done"))) if box.is_dir() else 0
+        return {"queued": queued, "accepted": accepted,
+                "state": "running" if rc is None else ("finished" if rc == 0 else "failed"), "returncode": rc,
                 "prefix": str(cls.workdir.relative_to(root)).replace("\\", "/") + "/", "log": tail,
                 "seconds": round(time.time() - cls.started)}
 
@@ -241,12 +293,15 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         origin = self.headers.get("Origin", "")
         # only our own page may start runs (blocks other websites from posting to localhost)
-        if path != "/api/start" or origin not in (f"http://{host}",) or not self.headers.get("Content-Type", "").startswith("application/json"):
+        if path not in ("/api/start", "/api/request") or origin not in (f"http://{host}",) or not self.headers.get("Content-Type", "").startswith("application/json"):
             return self._send(403, b'{"error":"forbidden"}')
         try:
             n = int(self.headers.get("Content-Length", "0"))
             data = json.loads(self.rfile.read(min(n, 200000)) or b"{}")
-            res = Launcher.start(self.root.resolve(), str(data.get("repo_url", "")), str(data.get("problem", "")), bool(data.get("push")))
+            if path == "/api/request":
+                res = Launcher.queue(self.root.resolve(), str(data.get("text", "")))
+            else:
+                res = Launcher.start(self.root.resolve(), str(data.get("repo_url", "")), str(data.get("problem", "")), bool(data.get("push")))
             return self._send(400 if "error" in res else 200, json.dumps(res).encode())
         except Exception as e:
             return self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}).encode())
@@ -315,6 +370,7 @@ def main(argv=None) -> None:
     Handler.root = Path(a.runs_dir).resolve()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)   # localhost only
     print(f"Factory dashboard: http://127.0.0.1:{a.port}  (runs under {Handler.root})")
+    Launcher.recover(Handler.root)
     _idle_heartbeat()
     srv.serve_forever()
 
@@ -350,8 +406,8 @@ ul{margin:4px 0;padding-left:18px}a{color:var(--violet)}
 #repo,#prob{display:block;width:100%;margin-top:6px;padding:10px 12px;border:1px solid #d6d1de;border-radius:8px;font:400 14px var(--bf);color:var(--ink)}
 #repo:focus,#prob:focus{outline:2px solid var(--violet);border-color:var(--violet)}
 .card .chk{font-weight:400}.chk input{margin-right:6px;accent-color:var(--violet)}.row{display:flex;gap:14px;align-items:center}
-#go{background:var(--grad);color:#fff;border:0;border-radius:8px;padding:14px 32px;font:600 16px/1 var(--bf);cursor:pointer}#go:hover{opacity:.92}#go:disabled{opacity:.5;cursor:default}
-#msg{color:var(--red);font-weight:500}.hint{color:var(--mut);font-size:12px;margin:10px 0 0}#launch{margin-top:10px}#launch pre{background:#171717;color:#EBE9EF;padding:10px;border-radius:8px;max-height:160px;overflow:auto;font-size:12px;white-space:pre-wrap}
+#go,#crgo{background:var(--grad);color:#fff;border:0;border-radius:8px;padding:14px 32px;font:600 16px/1 var(--bf);cursor:pointer}#go:hover,#crgo:hover{opacity:.92}#go:disabled{opacity:.5;cursor:default}
+#msg,#crmsg{color:var(--red);font-weight:500}#cr{max-width:1200px;margin:16px auto 0;padding:0 24px}#crt{width:100%}.hint{color:var(--mut);font-size:12px;margin:10px 0 0}#launch{margin-top:10px}#launch pre{background:#171717;color:#EBE9EF;padding:10px;border-radius:8px;max-height:160px;overflow:auto;font-size:12px;white-space:pre-wrap}
 .toggle{background:#fff;color:var(--violet);border:0;border-radius:8px;padding:7px 16px;cursor:pointer;font:600 13px var(--bf)}
 </style></head><body>
 <header><h1>🏭 Software Factory board</h1><select id="runs"></select><button class="toggle" id="newrun" type="button">＋ New run</button><span id="status" class="pill"></span><span id="upd" style="margin-left:auto;font-size:12px;opacity:.8"></span></header>
@@ -365,6 +421,11 @@ ul{margin:4px 0;padding-left:18px}a{color:var(--violet)}
  <div class="row"><button id="go" type="submit">▶ Start factory</button><span id="msg"></span></div>
  <p class="hint">At least one of the two is required. Keys and tokens are read from the environment the dashboard was started in, never from this page.</p>
  <div id="launch"></div></form></section>
+<section id="cr" style="display:none"><form id="crf" class="card">
+ <h2>Change request <small>(sent to the running factory)</small></h2>
+ <textarea id="crt" rows="3" placeholder="Describe a new requirement or change. The factory builds it right after the current job."></textarea>
+ <div class="row"><button id="crgo" type="submit">＋ Send change request</button><span id="crmsg"></span> <span id="crcount" class="hint"></span></div>
+</form></section>
 <main id="app"><p>Waiting for a run… start one with <code>python -m factory.demo</code> or <code>factory-auto</code>.</p></main>
 <script>
 let cur=null,waitPrefix=null;const $=s=>document.querySelector(s);
@@ -380,14 +441,19 @@ async function launch(){try{const l=await (await fetch('/api/launch')).json();co
  if(l.state==='idle'){el.innerHTML='';return}
  const c={running:'s-running',finished:'s-done',failed:'s-fail'}[l.state];
  el.innerHTML=`<span class="pill ${c}">${l.state}</span> ${l.state==='running'?'factory is working ('+l.seconds+'s) - the board below follows it':''}${l.state==='failed'?'<pre>'+esc(l.log)+'</pre>':''}`;
- $('#go').textContent=l.state==='running'?'＋ Queue change request':'▶ Start factory'}catch(e){}}
+ $('#go').disabled=l.state==='running';
+ $('#cr').style.display=l.state==='running'?'':'none';$('#crcount').textContent='queued: '+(l.queued||0)+' · accepted: '+(l.accepted||0)}catch(e){}}
+$('#crf').onsubmit=async e=>{e.preventDefault();const t=$('#crt').value.trim(),m=$('#crmsg');m.textContent='';
+ if(!t){m.textContent='Describe the change first.';return}
+ const r=await fetch('/api/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});
+ const j=await r.json();if(!r.ok){m.textContent=j.error||'could not send';return}
+ $('#crt').value='';m.textContent='Sent. The factory builds it after the current job.';launch()};
 $('#newrun').onclick=()=>{$('#start').style.display=$('#start').style.display==='none'?'':'none'};
 $('#f').onsubmit=async e=>{e.preventDefault();const repo=$('#repo').value.trim(),prob=$('#prob').value.trim(),m=$('#msg');m.textContent='';
  if(!repo&&!prob){m.textContent='Enter a GitHub link or a problem statement (at least one is required).';return}
  $('#go').disabled=true;
  const r=await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({repo_url:repo,problem:prob,push:$('#push').checked})});
  const j=await r.json();if(!r.ok){m.textContent=j.error||'could not start';$('#go').disabled=false;return}
- if(j.queued){m.textContent='Queued. The factory builds it after the current job.';$('#prob').value='';$('#go').disabled=false;return}
  waitPrefix=j.prefix;cur=null;$('#app').innerHTML='<p>Starting the factory… cloning and planning. The board appears as soon as the first stage begins.</p>';launch();tick()};
 async function tick(){try{launch();await loadRuns();if(!cur)return;const v=await (await fetch('/api/run/'+cur)).json();render(v);$('#upd').textContent='updated '+new Date().toLocaleTimeString()}catch(e){$('#upd').textContent='error: '+e}}
 function render(v){const st=$('#status');st.textContent=v.status;st.className='pill s-'+v.status;

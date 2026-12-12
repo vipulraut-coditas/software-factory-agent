@@ -28,11 +28,12 @@ def test_dashboard_queues_change_request_while_running(tmp_path):
             return None
     dashboard.Launcher.proc, dashboard.Launcher.workdir = Alive(), tmp_path / "auto" / "x"
     dashboard.Launcher.workdir.mkdir(parents=True)
-    r = dashboard.Launcher.start(tmp_path, "", "add dark mode", False)
-    assert r.get("queued") is True
-    assert len(list((dashboard.Launcher.workdir / "inbox").glob("*.md"))) == 1
-    assert "error" in dashboard.Launcher.start(tmp_path, "https://github.com/a/b", "x", False)
+    assert dashboard.Launcher.queue(tmp_path, "add dark mode").get("queued") is True
+    assert "error" in dashboard.Launcher.queue(tmp_path, "   ")
+    assert dashboard.Launcher.status(tmp_path)["queued"] == 1
+    assert "error" in dashboard.Launcher.start(tmp_path, "", "second run", False)   # a run is active
     dashboard.Launcher.proc = None
+    assert "error" in dashboard.Launcher.queue(tmp_path, "nobody home")
 
 
 def test_autopilot_builds_queued_request(tmp_path, monkeypatch):
@@ -45,3 +46,15 @@ def test_autopilot_builds_queued_request(tmp_path, monkeypatch):
     assert rc == 0
     assert seen[0] == "build a thing" and "add dark mode" in seen[1]
     assert (inbox / "a.done").exists()
+
+
+def test_dashboard_reattaches_to_live_run(tmp_path):
+    import os
+    wd = tmp_path / "auto" / "20260101-000000"
+    wd.mkdir(parents=True)
+    (wd / "pid").write_text(str(os.getpid()), encoding="utf-8")      # this process is certainly alive
+    dashboard.Launcher.proc = dashboard.Launcher.workdir = None
+    dashboard.Launcher.recover(tmp_path)
+    assert dashboard.Launcher.workdir == wd and dashboard.Launcher.proc.poll() is None
+    assert "error" in dashboard.Launcher.start(tmp_path, "", "second run", False)
+    dashboard.Launcher.proc = dashboard.Launcher.workdir = None
