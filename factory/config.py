@@ -44,3 +44,12 @@ def load_settings() -> Settings:
     s.test_timeout = int(os.getenv("FACTORY_TEST_TIMEOUT", s.test_timeout))
     s.max_rounds = int(os.getenv("FACTORY_MAX_ROUNDS", s.max_rounds))
     return s
+
+
+def parallel_workers() -> int:
+    """How many model-backed agents may work at the same time (the shared GPUs like 1-2; default 2)."""
+    import os
+    try:
+        return max(1, min(4, int(os.getenv("FACTORY_PARALLEL", "2"))))
+    except ValueError:
+        return 2

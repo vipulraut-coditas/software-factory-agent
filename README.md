@@ -97,6 +97,7 @@ All settings are environment variables (or `.env`):
 | `FACTORY_TIMEOUT` | seconds per model call (use 600 on slow shared servers) | 300 |
 | `FACTORY_TEST_TIMEOUT` | seconds per test run | 600 |
 | `FACTORY_MAX_ROUNDS` | code/verify rounds before STOP | 3 |
+| `FACTORY_PARALLEL` | agents allowed to work at the same time (1-4). Shared GPUs like 1-2 | 2 |
 | `FACTORY_MAX_TOKENS` | max output tokens per call | 12000 |
 | `FACTORY_QA_CHUNK` | acceptance criteria per QA call | 3 |
 | `GITHUB_TOKEN` | private clone, push, issue polling | none |
@@ -105,6 +106,15 @@ All settings are environment variables (or `.env`):
 | `FACTORY_GIT_NAME` / `FACTORY_GIT_EMAIL` | commit identity | `factory-bot` |
 
 Switching model means changing `FACTORY_MODEL` (and the URL and key if the server changes).
+### Parallel agents
+
+The coding stage runs up to `FACTORY_PARALLEL` agents at once. The plan's tasks form a graph: a task starts when
+everything it `depends_on` has finished and no running task touches the same files, so two independent tasks are
+coded side by side. As soon as a task is coded, the QA agent reviews just that task (while the other agent codes the
+next one); a Critical/High finding triggers one immediate fix pass for that task. QA test writing also runs its
+criteria chunks in parallel. After all tasks, the normal full test run and QA gate still decide the verdict.
+Set `FACTORY_PARALLEL=1` for strictly one agent at a time.
+
 Good open models: Qwen3-Coder, Qwen2.5-Coder 32B, DeepSeek-Coder-V2, Llama 3.3 70B. The model
 call retries on 402, 429 and 5xx with back-off, so rate-limited free endpoints still work (slowly).
 
@@ -187,7 +197,7 @@ pytest (default, also for empty repos), Maven, Gradle, Jest (needs `jest-junit`)
 ## Develop and test
 
 ```bash
-python -m pytest        # 51 tests, a scripted fake model (factory/fakes.py), no network
+python -m pytest        # 57 tests, a scripted fake model (factory/fakes.py), no network
 ```
 
 Covers unit tests, the verify scenarios (feature missing, built, test weakened, broken code),

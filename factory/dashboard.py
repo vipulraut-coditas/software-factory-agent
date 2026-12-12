@@ -113,6 +113,11 @@ def build_view(run: Path, root: Path) -> dict:
                     tasks[e["task"]]["note"] = e.get("detail", "")
             else:
                 move(e["task"], "rework", e.get("detail", "coder failed"))
+        elif t == "task_qa_start":
+            move(e["task"], "in_review", "QA agent reviewing this task")
+        elif t == "task_qa_end":
+            if e["task"] in tasks:
+                tasks[e["task"]]["note"] = ("QA review: " + (e.get("detail") or "no blocking findings"))[:200]
         elif t == "round_result":
             rep = _json(run / f"round_{e['round']}" / "report.json") or {}
             cs = rep.get("criteria", {})
@@ -152,6 +157,8 @@ def build_view(run: Path, root: Path) -> dict:
                "stage_end": lambda: f"■ {e.get('stage')} → {e.get('status')}" + (f" ({e.get('detail')})" if e.get("detail") else ""),
                "task_start": lambda: f"Task {e.get('task')} started",
                "task_end": lambda: f"Task {e.get('task')} {'coded' if e.get('ok') else 'FAILED'}: {e.get('detail', '')}",
+               "task_qa_start": lambda: f"QA agent reviewing task {e.get('task')}",
+               "task_qa_end": lambda: f"QA review of task {e.get('task')}: {e.get('findings', 0)} findings" + (f", {e.get('blocking')} blocking (fixing now)" if e.get("blocking") else ""),
                "round_result": lambda: f"Round {e.get('round')}: {e.get('verdict')} — {e.get('passed')}/{e.get('total')} tests pass, {e.get('problems')} problems",
                "run_end": lambda: f"Run finished: {e.get('verdict')} {e.get('message', '')}"}.get(e["type"], lambda: e["type"])()
         feed.append({"ts": e["ts"], "type": e["type"], "text": txt})

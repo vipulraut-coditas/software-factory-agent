@@ -52,6 +52,7 @@ class FloorReporter:
         self.progress = None
         self.tests = None
         self.interventions = 0
+        self.agents = None   # set while several agents run at once
         self.links: dict = {}
         self._sent: list[float] = []   # timestamps, for the 30/min limit
         self._lock = threading.Lock()
@@ -85,6 +86,8 @@ class FloorReporter:
             self.tests = {"passed": int(kw["tests"][0]), "failed": int(kw["tests"][1])}
         if kw.get("status") in STATUSES:
             self.status = kw["status"]
+        if "agents" in kw:
+            self.agents = int(kw["agents"])
         if kw.get("link"):
             self.links[kw["link"][0]] = kw["link"][1]
 
@@ -128,7 +131,7 @@ class FloorReporter:
 
     def _heartbeat_body(self) -> dict:
         b = {"type": "heartbeat", "stage": self.stage, "status": self.status, "now": self.now,
-             "agents_active": 1 if self.status == "working" else 0,
+             "agents_active": (max(self.agents, 1) if self.agents is not None else 1) if self.status == "working" else 0,
              "human_interventions": self.interventions, "usage": self._usage()}
         if self.message:
             b["message"] = self.message

@@ -67,7 +67,7 @@ def build_graph(llm, settings: Settings | None = None, reporter=None):
     g.add_node("plan", _report("plan", make_planner(llm), reporter))
     g.add_node("baseline", _report("baseline", make_baseline(settings), reporter))
     g.add_node("write_tests", _report("write_tests", make_write_tests(llm, settings), reporter))
-    g.add_node("code", _report("code", make_coder(llm), reporter))
+    g.add_node("code", _report("code", make_coder(llm, reporter), reporter))
     g.add_node("verify", _report("verify", make_verify(llm, settings), reporter))
     g.add_edge(START, "plan")
     g.add_conditional_edges("plan", _stop_if_blocked("baseline"), ["baseline", END])

@@ -146,18 +146,27 @@ def make_write_tests(llm, settings):
 
         def generate(extra: str = "") -> TestPlan:
             """Ask for tests a few criteria at a time, then merge. Raises StructuredError."""
+            from concurrent.futures import ThreadPoolExecutor
+            from .config import parallel_workers
             crits = plan.criteria
-            files, tests, notes = [], [], []
-            for i in range(0, len(crits), CHUNK):
-                part = crits[i:i + CHUNK]
+            parts = [crits[i:i + CHUNK] for i in range(0, len(crits), CHUNK)]
+
+            def one(n_part):
+                n, part = n_part
                 ids = {c.id for c in part}
-                n = i // CHUNK + 1
                 ask = (base + f"\n\nWRITE TESTS ONLY FOR THESE CRITERIA: {sorted(ids)}. Put them in ONE new file named "
                        f"tests/test_part{n}_<topic>.py (or the matching test folder/extension). Other criteria are handled in other calls. "
                        "Every listed criterion needs at least one test whose name contains its id, and every test must be listed in `tests`." + extra)
                 tp_part = ask_json(llm, ask, SYS_QA, TestPlan, agent="qa.write_tests", run_dir=run_dir, check=make_check(ids))
                 for f in tp_part.files:
-                    created.add(norm(f.path))     # so later chunks do not reject a repeat name
+                    created.add(norm(f.path))     # so other chunks do not reuse the name
+                return tp_part
+
+            # chunks are independent model calls (each writes its own file), so run them side by side, in order of merge
+            with ThreadPoolExecutor(max_workers=parallel_workers()) as ex:
+                results = list(ex.map(one, list(enumerate(parts, 1))))
+            files, tests, notes = [], [], []
+            for tp_part in results:
                 files += tp_part.files
                 tests += tp_part.tests
                 notes += tp_part.assumptions

@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from .events import emit
 
 from .gitutil import all_files, ls_files
-from .models import CodeEdits, Edit
+from .config import parallel_workers
+from .models import CodeEdits, Edit, Review
 from .safety import is_test_file, norm, path_problem, read_text
 from .structured import StructuredError, ask_json
 
@@ -92,7 +95,36 @@ def _files_for(repo, tracked: set[str], names: list[str], budget=36000):
     return out
 
 
-def make_coder(llm):
+def schedule_tasks(tasks: list[dict], work, workers: int) -> None:
+    """Run work(task) for every task, up to `workers` at a time. A task starts only when everything it
+    depends_on has finished and no running task touches the same files. Plan order is the priority."""
+    ids = {t["id"] for t in tasks}
+    finished: set[str] = set()
+    pending = list(tasks)
+    running: dict = {}                     # future -> task
+    footprint = lambda t: {norm(f) for f in t.get("files", []) + t.get("new_files", [])}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        while pending or running:
+            busy = set().union(*(footprint(t) for t in running.values())) if running else set()
+            for t in list(pending):
+                if len(running) >= workers:
+                    break
+                deps = [d for d in t.get("depends_on", []) if d in ids and d != t["id"]]
+                if all(d in finished for d in deps) and not (footprint(t) & busy):
+                    pending.remove(t)
+                    running[ex.submit(work, t)] = t
+                    busy |= footprint(t)
+            if not running and pending:    # circular depends_on: never deadlock, just run the next one
+                t = pending.pop(0)
+                running[ex.submit(work, t)] = t
+            if running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for f in done:
+                    finished.add(running.pop(f)["id"])
+                    f.result()
+
+
+def make_coder(llm, reporter=None):
     def code(state: dict) -> dict:
         repo, run_dir = Path(state["repo_path"]), state["run_dir"]
         plan = state["plan"]
@@ -101,42 +133,112 @@ def make_coder(llm):
         rnd = state.get("round", 0)
         qa_files = state.get("qa_result", {}).get("files", [])
         tests_blob = "\n\n".join(f"=== {p} (READ-ONLY test) ===\n{read_text(repo, p, 6000)}" for p in qa_files if (repo / p).is_file())
+        repo_lock, note_lock = threading.Lock(), threading.Lock()
+        notes: list[str] = []
+        active = [0]
 
-        if fix_list:    # round >= 1: one call that fixes the problems
-            jobs = [("fix", None)]
-        else:           # first pass: one call per planned task, in order
-            jobs = [("task", t) for t in plan["tasks"]]
-        notes = []
-        for kind, task in jobs:
-            tracked = set(all_files(repo))
+        def busy(delta: int) -> None:
+            with note_lock:
+                active[0] += delta
+                if reporter:
+                    reporter.update(agents=active[0])
+
+        def one_call(kind, task, fix_text="", worker=""):
+            """One coder model call. Returns (ok, files_edited, notes)."""
+            with repo_lock:
+                tracked = set(all_files(repo))
             tid = task["id"] if task else "FIX"
-            emit(run_dir, "task_start", task=tid, kind=kind, round=rnd)
             if kind == "task":
                 names = task["files"]
                 goal = f"Implement ONLY this task:\n{json.dumps(task, indent=1)}"
+                if fix_text:
+                    goal += "\n\nAn independent QA review of your first attempt found these problems. Fix them:\n" + fix_text
+                    names = names + task.get("new_files", [])
             else:
                 mentioned = [f for f in tracked if f in "\n".join(map(str, fix_list))]
                 names = mentioned + [f for t in plan["tasks"] for f in t["files"] + t["new_files"]]
                 goal = ("The QA gate rejected the previous attempt. Fix ALL of these problems:\n"
                         + "\n".join(f"- {x}" for x in fix_list))
-            cur = "\n\n".join(f"=== {p} ===\n{t}" for p, t in _files_for(repo, tracked, names)) or "(no existing files)"
+            with repo_lock:
+                cur = "\n\n".join(f"=== {p} ===\n{t}" for p, t in _files_for(repo, tracked, names)) or "(no existing files)"
             prompt = (f"REQUEST:\n{plan['request']}\n\nPLAN:\n{json.dumps(plan, indent=1)}\n\n{goal}\n\n"
                       f"CURRENT FILES:\n{cur}\n\nTESTS THE CHANGE MUST PASS:\n{tests_blob or '(none)'}\n\n"
                       f"Protected (never edit): {sorted(prot)[:30]}")
             if state.get("standards"):   # e.g. UI-library rules shipped inside node_modules
                 prompt += f"\n\nPROJECT RULES YOU MUST FOLLOW:\n{state['standards'][:8000]}"
+            edits = ask_json(llm, prompt, SYS_CODE, CodeEdits, agent=f"coder.round{rnd}" + (f".{tid}" if worker else ""),
+                             run_dir=run_dir,
+                             check=lambda ce: apply_edits(repo, ce.edits, prot, dry=True)
+                             or ([] if ce.edits else ["no edits returned"]))
+            with repo_lock:
+                apply_edits(repo, edits.edits, prot)
+            return [e.path for e in edits.edits], edits.notes
+
+        def review_task(task, paths) -> list[dict]:
+            """QA agent for ONE task, right after it was coded: independent review of just those files."""
+            from .verify import DEFAULT_STANDARDS, SYS_REVIEW
+            with repo_lock:
+                tracked = set(all_files(repo))
+                body = "\n\n".join(f"=== {p} ===\n{t}" for p, t in _files_for(repo, tracked, paths, budget=30000))
+            crit = [c for c in plan["criteria"] if c["id"] in task.get("criteria", [])] or plan["criteria"]
+            rv = ask_json(llm, f"PLAN CRITERIA:\n{json.dumps(crit, indent=1)}\n\nTASK:\n{json.dumps(task, indent=1)}\n\n"
+                               f"FILES AFTER THE CHANGE:\n{body}",
+                          SYS_REVIEW.format(standards=state.get("standards") or DEFAULT_STANDARDS), Review,
+                          agent=f"qa.review.task.{task['id']}", run_dir=run_dir)
+            return [f.model_dump() for f in rv.findings]
+
+        def do_task(task):
+            tid = task["id"]
+            busy(+1)
             try:
-                edits = ask_json(llm, prompt, SYS_CODE, CodeEdits, agent=f"coder.round{rnd}", run_dir=run_dir,
-                                 check=lambda ce: apply_edits(repo, ce.edits, prot, dry=True)
-                                 or ([] if ce.edits else ["no edits returned"]))
+                emit(run_dir, "task_start", task=tid, kind="task", round=rnd)
+                try:
+                    paths, note = one_call("task", task, worker="t")
+                except StructuredError as e:
+                    with note_lock:
+                        notes.append(f"coder failed on task {tid}: {e}")
+                    emit(run_dir, "task_end", task=tid, ok=False, round=rnd, detail=str(e)[:200])
+                    return
+                emit(run_dir, "task_end", task=tid, ok=True, round=rnd, detail=(note or "")[:200], files=paths[:10])
+                with note_lock:
+                    notes.append(note)
+                # ---- QA for this task starts now, while other tasks are still being coded
+                emit(run_dir, "task_qa_start", task=tid, round=rnd)
+                try:
+                    found = review_task(task, paths)
+                except StructuredError as e:
+                    emit(run_dir, "task_qa_end", task=tid, ok=True, findings=0, detail=f"review skipped: {str(e)[:120]}")
+                    return
+                bad = [f for f in found if f["severity"] in ("Critical", "High")]
+                emit(run_dir, "task_qa_end", task=tid, ok=not bad, findings=len(found), blocking=len(bad),
+                     detail="; ".join(f["title"] for f in bad)[:200])
+                if bad:     # one immediate fix pass for this task; the final gate still decides the verdict
+                    text = "\n".join(f"- [{f['severity']}] {f['title']} ({f['file']}:{f['line']}) input: {f['input']} "
+                                     f"expected: {f['expected']} actual: {f['actual']}" for f in bad)
+                    emit(run_dir, "task_start", task=tid, kind="task_fix", round=rnd)
+                    try:
+                        paths2, note2 = one_call("task", task, fix_text=text, worker="t")
+                        emit(run_dir, "task_end", task=tid, ok=True, round=rnd, detail=("fixed after QA: " + (note2 or ""))[:200],
+                             files=sorted(set(paths + paths2))[:10])
+                    except StructuredError as e:
+                        emit(run_dir, "task_end", task=tid, ok=True, round=rnd, detail=f"QA fix not applied: {str(e)[:120]}", files=paths[:10])
+            finally:
+                busy(-1)
+
+        if fix_list:    # round >= 1: one call that fixes the problems
+            emit(run_dir, "task_start", task="FIX", kind="fix", round=rnd)
+            busy(+1)
+            try:
+                paths, note = one_call("fix", None)
+                notes.append(note)
+                emit(run_dir, "task_end", task="FIX", ok=True, round=rnd, detail=(note or "")[:200], files=paths[:10])
             except StructuredError as e:
-                notes.append(f"coder failed on {kind} {task['id'] if task else ''}: {e}")
-                emit(run_dir, "task_end", task=tid, ok=False, round=rnd, detail=str(e)[:200])
-                continue
-            apply_edits(repo, edits.edits, prot)
-            notes.append(edits.notes)
-            emit(run_dir, "task_end", task=tid, ok=True, round=rnd, detail=(edits.notes or "")[:200],
-                 files=[e.path for e in edits.edits][:10])
+                notes.append(f"coder failed on fix: {e}")
+                emit(run_dir, "task_end", task="FIX", ok=False, round=rnd, detail=str(e)[:200])
+            finally:
+                busy(-1)
+        else:           # first pass: independent tasks in parallel, each followed by its own QA review
+            schedule_tasks(plan["tasks"], do_task, parallel_workers())
         return {"message": " | ".join(n for n in notes if n)[:1000]}
 
     return code
